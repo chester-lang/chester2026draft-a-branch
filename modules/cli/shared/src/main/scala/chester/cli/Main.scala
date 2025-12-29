@@ -12,10 +12,10 @@ object Main {
     s"""$progName - Chester CLI
        |
        |Usage:
-       |  $progName [run] [file]                 Start the REPL or type-check a file
-       |  $progName compile <file> [--output <path>]  Type-check and emit the elaborated AST
-       |  $progName ts <file|dir> [--output <path>]   Type-check and emit TypeScript for a file or directory
-       |  $progName go <file|dir> [--output <path>] [--go-sigs <file>]  Type-check and emit Go for a file or directory
+       |  $progName [run] [file] [--module-root <dir>] [--module-path <dir>]  Start the REPL or type-check a file
+       |  $progName compile <file> [--output <path>] [--module-root <dir>] [--module-path <dir>]  Type-check and emit the elaborated AST
+       |  $progName ts <file|dir> [--output <path>] [--module-root <dir>] [--module-path <dir>]  Type-check and emit TypeScript for a file or directory
+       |  $progName go <file|dir> [--output <path>] [--go-sigs <file>] [--module-root <dir>] [--module-path <dir>]  Type-check and emit Go for a file or directory
        |  $progName go-extract <packages...> [--output <file>]  Extract Go package type signatures
        |  $progName format <file>                Format a Chester source file in-place
        |  $progName version                      Show version information
@@ -60,82 +60,135 @@ object Main {
       Left(s"Unknown command or option: '$bad'")
   }
 
-  private def parseRun(args: List[String]): Either[String, Config] = args match {
-    case Nil =>
-      Right(Config.Run(None))
-    case file :: Nil =>
-      Right(Config.Run(Some(file)))
-    case _ =>
-      Left("run accepts at most one file path")
+  private def parseRun(args: List[String]): Either[String, Config] = {
+    def loop(rest: List[String], file: Option[String], module: ModuleOptions): Either[String, Config] = rest match
+      case Nil =>
+        Right(Config.Run(file, module))
+      case "--module-root" :: value :: tail =>
+        loop(tail, file, module.copy(root = Some(value)))
+      case "--module-root" :: Nil =>
+        Left("run option --module-root requires a value")
+      case "--module-path" :: value :: tail =>
+        loop(tail, file, module.copy(paths = module.paths :+ value))
+      case "--module-path" :: Nil =>
+        Left("run option --module-path requires a value")
+      case opt :: _ if opt.startsWith("-") =>
+        Left(s"Unknown run option: $opt")
+      case value :: tail =>
+        file match
+          case None    => loop(tail, Some(value), module)
+          case Some(_) => Left("run accepts at most one file path")
+
+    loop(args, file = None, module = ModuleOptions())
   }
 
   private def parseCompile(args: List[String]): Either[String, Config] = {
-    def loop(rest: List[String], output: Option[String], input: Option[String]): Either[String, Config] = {
+    def loop(
+        rest: List[String],
+        output: Option[String],
+        input: Option[String],
+        module: ModuleOptions
+    ): Either[String, Config] = {
       rest match {
         case Nil =>
           input match {
-            case Some(in) => Right(Config.Compile(in, output))
+            case Some(in) => Right(Config.Compile(in, output, module))
             case None     => Left("compile requires an input file")
           }
         case ("--output" | "-o") :: value :: tail =>
-          loop(tail, Some(value), input)
+          loop(tail, Some(value), input, module)
         case ("--output" | "-o") :: Nil =>
           Left("compile option --output requires a value")
+        case "--module-root" :: value :: tail =>
+          loop(tail, output, input, module.copy(root = Some(value)))
+        case "--module-root" :: Nil =>
+          Left("compile option --module-root requires a value")
+        case "--module-path" :: value :: tail =>
+          loop(tail, output, input, module.copy(paths = module.paths :+ value))
+        case "--module-path" :: Nil =>
+          Left("compile option --module-path requires a value")
         case opt :: _ if opt.startsWith("-") =>
           Left(s"Unknown compile option: $opt")
         case value :: tail =>
           input match {
-            case None    => loop(tail, output, Some(value))
+            case None    => loop(tail, output, Some(value), module)
             case Some(_) => Left("compile accepts only one input file")
           }
       }
     }
 
-    loop(args, output = None, input = None)
+    loop(args, output = None, input = None, module = ModuleOptions())
   }
 
   private def parseCompileTS(args: List[String]): Either[String, Config] = {
-    def loop(rest: List[String], output: Option[String], input: Option[String]): Either[String, Config] = rest match
+    def loop(
+        rest: List[String],
+        output: Option[String],
+        input: Option[String],
+        module: ModuleOptions
+    ): Either[String, Config] = rest match
       case Nil =>
         input match
-          case Some(in) => Right(Config.CompileTS(in, output))
+          case Some(in) => Right(Config.CompileTS(in, output, module))
           case None     => Left("ts requires an input file or directory")
       case ("--output" | "-o") :: value :: tail =>
-        loop(tail, Some(value), input)
+        loop(tail, Some(value), input, module)
       case ("--output" | "-o") :: Nil =>
         Left("ts option --output requires a value")
+      case "--module-root" :: value :: tail =>
+        loop(tail, output, input, module.copy(root = Some(value)))
+      case "--module-root" :: Nil =>
+        Left("ts option --module-root requires a value")
+      case "--module-path" :: value :: tail =>
+        loop(tail, output, input, module.copy(paths = module.paths :+ value))
+      case "--module-path" :: Nil =>
+        Left("ts option --module-path requires a value")
       case opt :: _ if opt.startsWith("-") =>
         Left(s"Unknown ts option: $opt")
       case value :: tail =>
         input match
-          case None    => loop(tail, output, Some(value))
+          case None    => loop(tail, output, Some(value), module)
           case Some(_) => Left("ts accepts only one input path")
 
-    loop(args, output = None, input = None)
+    loop(args, output = None, input = None, module = ModuleOptions())
   }
 
   private def parseCompileGo(args: List[String]): Either[String, Config] = {
-    def loop(rest: List[String], output: Option[String], input: Option[String], goSigs: Option[String]): Either[String, Config] = rest match
+    def loop(
+        rest: List[String],
+        output: Option[String],
+        input: Option[String],
+        goSigs: Option[String],
+        module: ModuleOptions
+    ): Either[String, Config] = rest match
       case Nil =>
         input match
-          case Some(in) => Right(Config.CompileGo(in, output, goSigs))
+          case Some(in) => Right(Config.CompileGo(in, output, goSigs, module))
           case None     => Left("go requires an input file or directory")
       case ("--output" | "-o") :: value :: tail =>
-        loop(tail, Some(value), input, goSigs)
+        loop(tail, Some(value), input, goSigs, module)
       case ("--output" | "-o") :: Nil =>
         Left("go option --output requires a value")
       case "--go-sigs" :: value :: tail =>
-        loop(tail, output, input, Some(value))
+        loop(tail, output, input, Some(value), module)
       case "--go-sigs" :: Nil =>
         Left("go option --go-sigs requires a value")
+      case "--module-root" :: value :: tail =>
+        loop(tail, output, input, goSigs, module.copy(root = Some(value)))
+      case "--module-root" :: Nil =>
+        Left("go option --module-root requires a value")
+      case "--module-path" :: value :: tail =>
+        loop(tail, output, input, goSigs, module.copy(paths = module.paths :+ value))
+      case "--module-path" :: Nil =>
+        Left("go option --module-path requires a value")
       case opt :: _ if opt.startsWith("-") =>
         Left(s"Unknown go option: $opt")
       case value :: tail =>
         input match
-          case None    => loop(tail, output, Some(value), goSigs)
+          case None    => loop(tail, output, Some(value), goSigs, module)
           case Some(_) => Left("go accepts only one input path")
 
-    loop(args, output = None, input = None, goSigs = None)
+    loop(args, output = None, input = None, goSigs = None, module = ModuleOptions())
   }
 
   private def parseExtractGoTypes(args: List[String]): Either[String, Config] = {

@@ -2,12 +2,12 @@ package chester.cli
 
 import scala.language.experimental.genericNumberLiterals
 
-import chester.core.AST
+import chester.core.{AST, CST, StmtAST}
 import chester.error.*
 import chester.reader.{CharReader, FileNameAndContent, ParseError, Parser, Source, Tokenizer}
 import chester.backend.TypeScriptBackend
 import chester.backend.GoBackend
-import chester.tyck.{CoreTypeChecker, ElabConstraint, ElabContext, ElabHandlerConf, ElabProblem, substituteSolutions}
+import chester.tyck.{CoreTypeChecker, ElabConstraint, ElabContext, ElabHandlerConf, ElabProblem, Elaborator, substituteSolutions}
 import chester.error.VectorReporter
 import chester.interop.typescript.TypeScriptToChester
 import chester.interop.golang.GoToChester
@@ -20,6 +20,8 @@ import chester.utils.io.*
 import chester.utils.term.*
 import chester.utils.term.InputStatus.Complete
 import chester.utils.term.{EndOfFile, LineRead, ReadLineResult, StatusError, UserInterrupted}
+
+import scala.collection.mutable
 
 class CLI[F[_]](using runner: Runner[F], terminal: Terminal[F], io: IO[F]) {
   private given DocConf = DocConf.Default
@@ -42,11 +44,361 @@ class CLI[F[_]](using runner: Runner[F], terminal: Terminal[F], io: IO[F]) {
     override val continuationPrompt: fansi.Str = fansi.Str("... ")
   }
 
+  private final case class ModuleMeta(depends: Vector[String])
+
+  private final case class ModuleLoadResult(
+      csts: Vector[CST],
+      mainIndex: Int,
+      mainSource: Source,
+      jsImportSpecifiers: Set[String],
+      goImportSpecifiers: Set[String]
+  )
+
   private def renderProblems(problems: Seq[Problem], source: Source): Seq[String] = {
     val reader = source.readContent.toOption
       .map(content => SourceReader.fromFileContent(FileContent(content, source.offset)))
       .getOrElse(SourceReader.empty)
     problems.map(p => p.renderDoc(using summon[DocConf], reader).toString)
+  }
+
+  private def parentDir(path: io.Path): io.Path = {
+    val pathStr = io.pathOps.asString(path)
+    val idx = pathStr.lastIndexOf('/')
+    if idx <= 0 then io.pathOps.of(".") else io.pathOps.of(pathStr.take(idx))
+  }
+
+  private def parseCst(source: Source): Either[Seq[String], CST] = {
+    given parseReporter: VectorReporter[ParseError] = new VectorReporter[ParseError]()
+    val parsed = for {
+      chars <- CharReader.read(source)
+      tokens <- Tokenizer.tokenize(chars)
+    } yield Parser.parseFile(tokens)
+
+    val parseProblems = parseReporter.getReports
+    if parseProblems.nonEmpty then Left(renderProblems(parseProblems, source))
+    else {
+      parsed match
+        case Left(err)  => Left(renderProblems(Seq(err), source))
+        case Right(cst) => Right(cst)
+    }
+  }
+
+  private def parsePackageImportName(elem: CST): Option[String] = elem match
+    case CST.SeqOf(elements, _) =>
+      val elems = elements.toVector
+      elems.headOption match
+        case Some(CST.Symbol("import", _)) =>
+          if elems.exists { case CST.StringLiteral(_, _) => true; case _ => false } then None
+          else parseDottedName(elems.drop(1))
+        case _ => None
+    case _ => None
+
+  private def parseDottedName(parts: Vector[CST]): Option[String] = {
+    if parts.isEmpty then None
+    else {
+      val names = mutable.ArrayBuffer.empty[String]
+      var expectName = true
+      var ok = true
+      parts.foreach {
+        case CST.Symbol(".", _) =>
+          if expectName then ok = false
+          else expectName = true
+        case CST.Symbol(name, _) =>
+          if !expectName && names.nonEmpty then ok = false
+          else {
+            names += name
+            expectName = false
+          }
+        case _ =>
+          ok = false
+      }
+      if ok && names.nonEmpty && !expectName then Some(names.mkString(".")) else None
+    }
+  }
+
+  private def stripPackageImports(cst: CST): (CST, Vector[String]) = cst match
+    case CST.Block(elements, tail, span) =>
+      val kept = Vector.newBuilder[CST]
+      val imports = Vector.newBuilder[String]
+      elements.foreach { elem =>
+        parsePackageImportName(elem) match
+          case Some(name) => imports += name
+          case None       => kept += elem
+      }
+      val (newTail, tailImports) = tail match
+        case Some(t) =>
+          parsePackageImportName(t) match
+            case Some(name) => (None, Vector(name))
+            case None       => (Some(t), Vector.empty)
+        case None => (None, Vector.empty)
+      (CST.Block(kept.result(), newTail, span), imports.result() ++ tailImports)
+    case other =>
+      (other, Vector.empty)
+
+  private def collectJSImportSpecifiers(cst: CST): Set[String] = {
+    def walk(node: CST): Vector[String] = node match
+      case CST.Block(elements, tail, _) =>
+        elements.flatMap(walk) ++ tail.toVector.flatMap(walk)
+      case CST.SeqOf(elements, _) =>
+        val elems = elements.toVector
+        val here =
+          if elems.headOption.exists { case CST.Symbol("import", _) => true; case _ => false }
+          then elems.collectFirst { case CST.StringLiteral(mod, _) => mod }.toVector
+          else Vector.empty
+        here ++ elems.flatMap(walk)
+      case CST.Tuple(elements, _) =>
+        elements.flatMap(walk)
+      case CST.ListLiteral(elements, _) =>
+        elements.flatMap(walk)
+      case _ => Vector.empty
+    walk(cst).toSet
+  }
+
+  private def sexpList(cst: CST): Vector[CST] = cst match
+    case CST.SeqOf(elements, _) => elements.toVector
+    case CST.Tuple(elements, _) =>
+      if elements.length == 1 then sexpList(elements.head) else elements
+    case CST.Block(elements, tail, _) =>
+      tail.map(sexpList).getOrElse(elements)
+    case other => Vector(other)
+
+  private def nameFromCst(cst: CST): Option[String] = cst match
+    case CST.Symbol(name, _)         => Some(name)
+    case CST.StringLiteral(value, _) => Some(value)
+    case _                           => None
+
+  private def extractModuleMeta(cst: CST): ModuleMeta = {
+    val top = sexpList(cst) match
+      case head +: tail if nameFromCst(head).contains("module") => tail
+      case other                                                => other
+
+    val depends = top.flatMap { entry =>
+      sexpList(entry) match
+        case head +: rest if nameFromCst(head).exists(k => k == "depends" || k == "requires") =>
+          rest.flatMap(nameFromCst)
+        case _ => Vector.empty
+    }
+
+    ModuleMeta(depends.distinct)
+  }
+
+  private def parseModuleMeta(content: String, sourceName: String): Either[Seq[String], ModuleMeta] = {
+    val source = Source(FileNameAndContent(sourceName, content))
+    parseCst(source).map(extractModuleMeta)
+  }
+
+  private def loadModuleMeta(root: io.Path): F[ModuleMeta] = {
+    val metaPath = io.pathOps.join(root, "module.sexp")
+    IO.exists(metaPath).flatMap { exists =>
+      if !exists then Runner.pure(ModuleMeta(Vector.empty))
+      else {
+        IO.readString(metaPath).flatMap { content =>
+          parseModuleMeta(content, io.pathOps.asString(metaPath)) match
+            case Left(errors) =>
+              printLines(errors, toStderr = true).map(_ => ModuleMeta(Vector.empty))
+            case Right(meta) =>
+              Runner.pure(meta)
+        }
+      }
+    }
+  }
+
+  private def resolveDependencyPath(
+      dep: String,
+      baseRoot: io.Path,
+      searchRoots: Vector[io.Path]
+  ): F[Option[io.Path]] = {
+    val depPath = io.pathOps.of(dep)
+    val candidates =
+      if io.pathOps.isAbsolute(depPath) then Vector(depPath)
+      else if dep.contains("/") || dep.contains("\\") then Vector(io.pathOps.join(baseRoot, dep))
+      else searchRoots.map(root => io.pathOps.join(root, dep))
+
+    findFirstExistingDir(candidates)
+  }
+
+  private def findFirstExistingDir(candidates: Vector[io.Path]): F[Option[io.Path]] = {
+    candidates.foldLeft(Runner.pure[F, Option[io.Path]](None)) { (accF, candidate) =>
+      accF.flatMap {
+        case some @ Some(_) => Runner.pure(some)
+        case None =>
+          IO.exists(candidate).flatMap { exists =>
+            if !exists then Runner.pure(None)
+            else IO.isDirectory(candidate).map(ok => if ok then Some(candidate) else None)
+          }
+      }
+    }
+  }
+
+  private def resolveModuleRoots(
+      mainPath: io.Path,
+      module: ModuleOptions
+  ): F[Either[Seq[String], Vector[io.Path]]] = {
+    val root = module.root.map(io.pathOps.of).getOrElse(parentDir(mainPath))
+    val searchRoots = module.paths.map(io.pathOps.of)
+    val errors = mutable.ArrayBuffer.empty[String]
+    val roots = mutable.ArrayBuffer.empty[io.Path]
+    val seen = mutable.Set.empty[String]
+
+    def visit(moduleRoot: io.Path): F[Unit] = {
+      val rootStr = io.pathOps.asString(moduleRoot)
+      if seen.contains(rootStr) then Runner.pure(())
+      else {
+        seen += rootStr
+        roots += moduleRoot
+        loadModuleMeta(moduleRoot).flatMap { meta =>
+          meta.depends.foldLeft(Runner.pure[F, Unit](())) { (accF, dep) =>
+            accF.flatMap { _ =>
+              resolveDependencyPath(dep, moduleRoot, searchRoots).flatMap {
+                case Some(depRoot) => visit(depRoot)
+                case None =>
+                  errors += s"Cannot resolve module dependency '$dep'"
+                  Runner.pure(())
+              }
+            }
+          }
+        }
+      }
+    }
+
+    visit(root).map { _ =>
+      if errors.nonEmpty then Left(errors.toVector) else Right(roots.toVector)
+    }
+  }
+
+  private def listFilesRecursive(dir: io.Path): F[Vector[io.Path]] = {
+    IO.listFiles(dir).flatMap { entries =>
+      entries.foldLeft(Runner.pure[F, Vector[io.Path]](Vector.empty)) { (accF, entry) =>
+        accF.flatMap { acc =>
+          IO.isDirectory(entry).flatMap { isDir =>
+            if isDir then listFilesRecursive(entry).map(acc ++ _)
+            else Runner.pure(acc :+ entry)
+          }
+        }
+      }
+    }
+  }
+
+  private def resolvePackageFiles(pkg: String, moduleRoots: Vector[io.Path]): F[Option[Vector[io.Path]]] = {
+    val relPath = pkg.split('.').filter(_.nonEmpty).mkString("/")
+
+    def firstDir: F[Option[Vector[io.Path]]] =
+      moduleRoots.foldLeft(Runner.pure[F, Option[Vector[io.Path]]](None)) { (accF, root) =>
+        accF.flatMap {
+          case some @ Some(_) => Runner.pure(some)
+          case None =>
+            val dir = io.pathOps.join(root, relPath)
+            IO.exists(dir).flatMap { exists =>
+              if !exists then Runner.pure(None)
+              else IO.isDirectory(dir).flatMap { ok =>
+                if !ok then Runner.pure(None)
+                else
+                  listFilesRecursive(dir).map { files =>
+                    val chesterFiles = files.filter(p => io.pathOps.baseName(p).endsWith(".chester"))
+                    Some(chesterFiles.sortBy(io.pathOps.asString).toVector)
+                  }
+              }
+            }
+        }
+      }
+
+    def firstFile: F[Option[Vector[io.Path]]] =
+      moduleRoots.foldLeft(Runner.pure[F, Option[Vector[io.Path]]](None)) { (accF, root) =>
+        accF.flatMap {
+          case some @ Some(_) => Runner.pure(some)
+          case None =>
+            val file = io.pathOps.join(root, s"$relPath.chester")
+            IO.exists(file).map { exists =>
+              if exists then Some(Vector(file)) else None
+            }
+        }
+      }
+
+    firstDir.flatMap {
+      case some @ Some(_) => Runner.pure(some)
+      case None           => firstFile
+    }
+  }
+
+  private def parseChesterFile(
+      path: io.Path
+  ): F[Either[Seq[String], (Source, CST, Vector[String], Set[String])]] = {
+    IO.readString(path).map { content =>
+      val pathStr = io.pathOps.asString(path)
+      val source = Source(FileNameAndContent(pathStr, content))
+      parseCst(source).map { cst =>
+        val (stripped, packageImports) = stripPackageImports(cst)
+        val jsImports = collectJSImportSpecifiers(stripped)
+        (source, stripped, packageImports, jsImports)
+      }
+    }
+  }
+
+  private def loadModuleSources(
+      mainPath: io.Path,
+      module: ModuleOptions
+  ): F[Either[Seq[String], ModuleLoadResult]] = {
+    resolveModuleRoots(mainPath, module).flatMap {
+      case Left(errors) => Runner.pure(Left(errors))
+      case Right(moduleRoots) =>
+        val loaded = mutable.ArrayBuffer.empty[(Source, CST)]
+        val jsImports = mutable.Set.empty[String]
+        val goImports = mutable.Set.empty[String]
+        val queue = mutable.Queue.empty[String]
+        val seenPackages = mutable.Set.empty[String]
+        val seenFiles = mutable.Set.empty[String]
+        val errors = mutable.ArrayBuffer.empty[String]
+
+        def addFile(path: io.Path): F[Unit] = {
+          val pathStr = io.pathOps.asString(path)
+          if seenFiles.contains(pathStr) then Runner.pure(())
+          else {
+            parseChesterFile(path).flatMap {
+              case Left(parseErrors) =>
+                errors ++= parseErrors
+                Runner.pure(())
+              case Right((source, cst, packageImports, jsSpecs)) =>
+                seenFiles += pathStr
+                loaded += ((source, cst))
+                jsImports ++= jsSpecs
+                goImports ++= jsSpecs.filter(_.startsWith("go:"))
+                queue.enqueueAll(packageImports)
+                Runner.pure(())
+            }
+          }
+        }
+
+        def loop(): F[Unit] = {
+          if queue.isEmpty then Runner.pure(())
+          else {
+            val pkg = queue.dequeue()
+            if seenPackages.contains(pkg) then loop()
+            else {
+              seenPackages += pkg
+              resolvePackageFiles(pkg, moduleRoots).flatMap {
+                case None =>
+                  errors += s"Cannot resolve package import '$pkg'"
+                  loop()
+                case Some(files) =>
+                  files.foldLeft(Runner.pure[F, Unit](())) { (accF, p) =>
+                    accF.flatMap(_ => addFile(p))
+                  }.flatMap(_ => loop())
+              }
+            }
+          }
+        }
+
+        addFile(mainPath).flatMap { _ =>
+          loop().map { _ =>
+            if errors.nonEmpty then Left(errors.toVector)
+            else {
+              val mainSource = loaded.headOption.map(_._1).getOrElse(Source(FileNameAndContent("<module>", "")))
+              val csts = loaded.map(_._2).toVector
+              Right(ModuleLoadResult(csts, mainIndex = 0, mainSource, jsImports.toSet, goImports.toSet))
+            }
+          }
+        }
+    }
   }
 
   private def analyze(
@@ -94,6 +446,93 @@ class CLI[F[_]](using runner: Runner[F], terminal: Terminal[F], io: IO[F]) {
           }
       }
     }
+  }
+
+  private def analyzeModule(
+      load: ModuleLoadResult,
+      jsImports: Map[String, JSImportSignature],
+      goImports: Map[String, GoImportSignature]
+  ): Either[Seq[String], (AST, Option[AST])] = {
+    given elabReporter: VectorReporter[ElabProblem] = new VectorReporter[ElabProblem]()
+
+    val module = ProceduralSolverModule
+    val solver = module.makeSolver[ElabConstraint](new ElabHandlerConf(module))
+    val allImports = jsImports ++ goImports.map { case (k, v) => (k, JSImportSignature(v.fields)) }
+    val baseCtx = ElabContext(bindings = Map.empty, types = Map.empty, jsImports = allImports, reporter = elabReporter)
+    val preCtx = Elaborator.preRegisterDefs(load.csts, baseCtx)(using module, solver)
+
+    val resultCells = load.csts.map { cst =>
+      val resultCell = module.newOnceCell[ElabConstraint, AST](solver)
+      val typeCell = module.newOnceCell[ElabConstraint, AST](solver)
+      module.addConstraint(solver, ElabConstraint.InferTopLevel(cst, resultCell, typeCell, preCtx))
+      (resultCell, typeCell)
+    }
+
+    module.run(solver)
+
+    val elabProblems = elabReporter.getReports
+    if elabProblems.nonEmpty then Left(renderProblems(elabProblems, load.mainSource))
+    else {
+      val asts = resultCells.map { (resCell, _) =>
+        module.readStable(solver, resCell).map(ast => substituteSolutions(ast)(using module, solver))
+      }
+      val tys = resultCells.map { (_, tyCell) =>
+        module.readStable(solver, tyCell).map(tpe => substituteSolutions(tpe)(using module, solver))
+      }
+
+      if asts.exists(_.isEmpty) then Left(Seq("Elaboration did not produce a result for one or more module files"))
+      else {
+        val merged = mergeModuleAsts(asts.flatten.toVector, load.mainIndex)
+        val mainTy = tys.lift(load.mainIndex).flatten
+        Right((merged, mainTy))
+      }
+    }
+  }
+
+  private def mergeModuleAsts(asts: Vector[AST], mainIndex: Int): AST = {
+    val stmts = mutable.ArrayBuffer.empty[StmtAST]
+    var tail: AST = AST.Tuple(Vector.empty, None)
+    var span: Option[Span] = None
+
+    asts.zipWithIndex.foreach { case (ast, idx) =>
+      span = span.orElse(ast.span)
+      ast match
+        case AST.Block(elements, blockTail, _) =>
+          stmts ++= elements
+          if idx == mainIndex then tail = blockTail
+        case other =>
+          if idx == mainIndex then tail = other
+          else stmts += StmtAST.ExprStmt(other, other.span)
+    }
+
+    AST.Block(stmts.toVector, tail, span)
+  }
+
+  private def resolveJSImportSignaturesFromSpecifiers(
+      specifiers: Set[String]
+  ): F[Map[String, JSImportSignature]] = {
+    specifiers.foldLeft(Runner.pure[F, Map[String, JSImportSignature]](Map.empty)) { (accF, spec) =>
+      accF.flatMap { acc =>
+        resolveJSImportSignature(spec).map {
+          case Some(sig) => acc + (JSImportSupport.normalizeModuleSpecifier(spec) -> sig)
+          case None      => acc
+        }
+      }
+    }
+  }
+
+  private def resolveGoImportSignaturesFromSpecifiers(
+      specifiers: Set[String],
+      preloadedSigs: Map[String, JSImportSignature]
+  ): F[Map[String, GoImportSignature]] = {
+    val names = specifiers.map(_.stripPrefix("go:"))
+    val relevant =
+      if names.nonEmpty then preloadedSigs.filter { case (key, _) => names.contains(key) }
+      else preloadedSigs
+    val goSigs = relevant.map { case (key, jsImportSig) =>
+      key -> GoImportSignature(jsImportSig.fields, key)
+    }
+    Runner.pure(goSigs)
   }
 
   private def printLines(lines: Seq[String], toStderr: Boolean): F[Unit] =
@@ -241,36 +680,40 @@ class CLI[F[_]](using runner: Runner[F], terminal: Terminal[F], io: IO[F]) {
     }
   }
 
-  private def runFile(pathStr: String): F[Unit] = {
+  private def runFile(pathStr: String, module: ModuleOptions): F[Unit] = {
     val path = io.pathOps.of(pathStr)
     for {
       exists <- IO.exists(path)
       _ <-
         if !exists then IO.println(s"Input file '$pathStr' does not exist.", toStderr = true)
         else {
-          for {
-            content <- IO.readString(path)
-            src = Source(FileNameAndContent(pathStr, content))
-            jsImports <- resolveJSImportSignatures(src, content)
-            _ <- showAnalysis(analyze(src, jsImports = jsImports), None)
-          } yield ()
+          loadModuleSources(path, module).flatMap {
+            case Left(errors) =>
+              printLines(errors, toStderr = true)
+            case Right(load) =>
+              resolveJSImportSignaturesFromSpecifiers(load.jsImportSpecifiers).flatMap { jsImports =>
+                showAnalysis(analyzeModule(load, jsImports, Map.empty), None)
+              }
+          }
         }
     } yield ()
   }
 
-  private def compileFile(input: String, output: Option[String]): F[Unit] = {
+  private def compileFile(input: String, output: Option[String], module: ModuleOptions): F[Unit] = {
     val path = io.pathOps.of(input)
     for {
       exists <- IO.exists(path)
       _ <-
         if !exists then IO.println(s"Input file '$input' does not exist.", toStderr = true)
         else {
-          for {
-            content <- IO.readString(path)
-            src = Source(FileNameAndContent(input, content))
-            jsImports <- resolveJSImportSignatures(src, content)
-            _ <- showAnalysis(analyze(src, jsImports = jsImports), output)
-          } yield ()
+          loadModuleSources(path, module).flatMap {
+            case Left(errors) =>
+              printLines(errors, toStderr = true)
+            case Right(load) =>
+              resolveJSImportSignaturesFromSpecifiers(load.jsImportSpecifiers).flatMap { jsImports =>
+                showAnalysis(analyzeModule(load, jsImports, Map.empty), output)
+              }
+          }
         }
     } yield ()
   }
@@ -321,7 +764,7 @@ class CLI[F[_]](using runner: Runner[F], terminal: Terminal[F], io: IO[F]) {
     io.pathOps.join(outDir, tsName)
   }
 
-  private def compileToTypeScript(input: String, output: Option[String]): F[Unit] = {
+  private def compileToTypeScript(input: String, output: Option[String], module: ModuleOptions): F[Unit] = {
     val inPath = io.pathOps.of(input)
     for {
       exists <- IO.exists(inPath)
@@ -348,20 +791,21 @@ class CLI[F[_]](using runner: Runner[F], terminal: Terminal[F], io: IO[F]) {
               inputsF.flatMap { paths =>
                 paths.foldLeft(Runner.pure[F, Unit](())) { (acc, p) =>
                   acc.flatMap { _ =>
-                    IO.readString(p).flatMap { content =>
-                      val src = Source(FileNameAndContent(io.pathOps.asString(p), content))
-                      resolveJSImportSignatures(src, content).flatMap { jsImports =>
-                        val result = analyze(src, jsImports = jsImports)
-                        result match
-                          case Left(errs) =>
-                            printLines(errs, toStderr = true)
-                          case Right((ast, _)) =>
-                            val tsProg = TypeScriptBackend.lowerProgram(ast)
-                            val rendered = tsProg.toDoc.toString
-                            val outPath = targetTsPath(p, outDir)
-                            IO.writeString(outPath, rendered, writeMode = WriteMode.Overwrite)
-                              .flatMap(_ => IO.println(s"Wrote TypeScript to '${io.pathOps.asString(outPath)}'."))
-                      }
+                    loadModuleSources(p, module).flatMap {
+                      case Left(errs) =>
+                        printLines(errs, toStderr = true)
+                      case Right(load) =>
+                        resolveJSImportSignaturesFromSpecifiers(load.jsImportSpecifiers).flatMap { jsImports =>
+                          analyzeModule(load, jsImports, Map.empty) match
+                            case Left(errs) =>
+                              printLines(errs, toStderr = true)
+                            case Right((ast, _)) =>
+                              val tsProg = TypeScriptBackend.lowerProgram(ast)
+                              val rendered = tsProg.toDoc.toString
+                              val outPath = targetTsPath(p, outDir)
+                              IO.writeString(outPath, rendered, writeMode = WriteMode.Overwrite)
+                                .flatMap(_ => IO.println(s"Wrote TypeScript to '${io.pathOps.asString(outPath)}'."))
+                        }
                     }
                   }
                 }
@@ -660,7 +1104,12 @@ class CLI[F[_]](using runner: Runner[F], terminal: Terminal[F], io: IO[F]) {
     }
   }
 
-  private def compileToGo(input: String, output: Option[String], goSigsFile: Option[String]): F[Unit] = {
+  private def compileToGo(
+      input: String,
+      output: Option[String],
+      goSigsFile: Option[String],
+      module: ModuleOptions
+  ): F[Unit] = {
     val inPath = io.pathOps.of(input)
     for {
       exists <- IO.exists(inPath)
@@ -678,21 +1127,26 @@ class CLI[F[_]](using runner: Runner[F], terminal: Terminal[F], io: IO[F]) {
                   .flatMap { paths =>
                     paths.foldLeft(Runner.pure[F, Unit](())) { (acc, p) =>
                       acc.flatMap { _ =>
-                        IO.readString(p).flatMap { content =>
-                          val src = Source(FileNameAndContent(io.pathOps.asString(p), content))
-                          loadGoSignaturesIfProvided(goSigsFile).flatMap { preloadedSigs =>
-                            resolveGoImportSignatures(src, content, preloadedSigs).flatMap { goImports =>
-                              analyze(src, goImports = goImports) match
-                                case Left(errors) =>
-                                  printLines(errors, toStderr = true)
-                                case Right((ast, _)) =>
-                                  val goProg = GoBackend.lowerProgram(ast)
-                                  val rendered = goProg.toDoc.toString
-                                  val outPath = targetGoPath(p, outDir)
-                                  IO.writeString(outPath, rendered, writeMode = WriteMode.Overwrite)
-                                    .flatMap(_ => IO.println(s"Wrote Go code to '${io.pathOps.asString(outPath)}'."))
+                        loadModuleSources(p, module).flatMap {
+                          case Left(errors) =>
+                            printLines(errors, toStderr = true)
+                          case Right(load) =>
+                            loadGoSignaturesIfProvided(goSigsFile).flatMap { preloadedSigs =>
+                              resolveGoImportSignaturesFromSpecifiers(load.goImportSpecifiers, preloadedSigs).flatMap { goImports =>
+                                val jsSpecs = load.jsImportSpecifiers -- load.goImportSpecifiers
+                                resolveJSImportSignaturesFromSpecifiers(jsSpecs).flatMap { jsImports =>
+                                  analyzeModule(load, jsImports, goImports) match
+                                    case Left(errors) =>
+                                      printLines(errors, toStderr = true)
+                                    case Right((ast, _)) =>
+                                      val goProg = GoBackend.lowerProgram(ast)
+                                      val rendered = goProg.toDoc.toString
+                                      val outPath = targetGoPath(p, outDir)
+                                      IO.writeString(outPath, rendered, writeMode = WriteMode.Overwrite)
+                                        .flatMap(_ => IO.println(s"Wrote Go code to '${io.pathOps.asString(outPath)}'."))
+                                }
+                              }
                             }
-                          }
                         }
                       }
                     }
@@ -705,20 +1159,25 @@ class CLI[F[_]](using runner: Runner[F], terminal: Terminal[F], io: IO[F]) {
               val outFileStr = output.getOrElse(defaultOut)
               val outPath = io.pathOps.of(outFileStr)
 
-              IO.readString(inPath).flatMap { content =>
-                val src = Source(FileNameAndContent(inStr, content))
-                loadGoSignaturesIfProvided(goSigsFile).flatMap { preloadedSigs =>
-                  resolveGoImportSignatures(src, content, preloadedSigs).flatMap { goImports =>
-                    analyze(src, goImports = goImports) match
-                      case Left(errors) =>
-                        printLines(errors, toStderr = true)
-                      case Right((ast, _)) =>
-                        val goProg = GoBackend.lowerProgram(ast)
-                        val rendered = goProg.toDoc.toString
-                        IO.writeString(outPath, rendered, writeMode = WriteMode.Overwrite)
-                          .flatMap(_ => IO.println(s"Wrote Go code to '${io.pathOps.asString(outPath)}'."))
+              loadModuleSources(inPath, module).flatMap {
+                case Left(errors) =>
+                  printLines(errors, toStderr = true)
+                case Right(load) =>
+                  loadGoSignaturesIfProvided(goSigsFile).flatMap { preloadedSigs =>
+                    resolveGoImportSignaturesFromSpecifiers(load.goImportSpecifiers, preloadedSigs).flatMap { goImports =>
+                      val jsSpecs = load.jsImportSpecifiers -- load.goImportSpecifiers
+                      resolveJSImportSignaturesFromSpecifiers(jsSpecs).flatMap { jsImports =>
+                        analyzeModule(load, jsImports, goImports) match
+                          case Left(errors) =>
+                            printLines(errors, toStderr = true)
+                          case Right((ast, _)) =>
+                            val goProg = GoBackend.lowerProgram(ast)
+                            val rendered = goProg.toDoc.toString
+                            IO.writeString(outPath, rendered, writeMode = WriteMode.Overwrite)
+                              .flatMap(_ => IO.println(s"Wrote Go code to '${io.pathOps.asString(outPath)}'."))
+                      }
+                    }
                   }
-                }
               }
             }
           }
@@ -731,16 +1190,16 @@ class CLI[F[_]](using runner: Runner[F], terminal: Terminal[F], io: IO[F]) {
       IO.println(s"Chester version: ${VersionInfo.current}")
     case Config.Help =>
       IO.println(Main.usage)
-    case Config.Run(None) =>
+    case Config.Run(None, _) =>
       runRepl()
-    case Config.Run(Some(path)) =>
-      runFile(path)
-    case Config.Compile(input, output) =>
-      compileFile(input, output)
-    case Config.CompileTS(input, output) =>
-      compileToTypeScript(input, output)
-    case Config.CompileGo(input, output, goSigs) =>
-      compileToGo(input, output, goSigs)
+    case Config.Run(Some(path), module) =>
+      runFile(path, module)
+    case Config.Compile(input, output, module) =>
+      compileFile(input, output, module)
+    case Config.CompileTS(input, output, module) =>
+      compileToTypeScript(input, output, module)
+    case Config.CompileGo(input, output, goSigs, module) =>
+      compileToGo(input, output, goSigs, module)
     case Config.ExtractGoTypes(packages, output) =>
       extractGoTypes(packages, output)
     case Config.Format(input) =>
